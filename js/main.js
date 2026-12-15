@@ -107,7 +107,29 @@ document.addEventListener('DOMContentLoaded', () => {
       applySyncedStateTo3D(latestSyncedState);
     }
     Temple3D.setOnCardClick((slotIdx) => {
-      if (isParticipantMode) return;
+      if (isParticipantMode) {
+        const syncedWishes = (latestSyncedState && Array.isArray(latestSyncedState.wishes))
+          ? latestSyncedState.wishes
+          : [];
+        const showNames = Boolean(latestSyncedState && latestSyncedState.showNames);
+        const found = syncedWishes.find((w) => w.slotIndex === slotIdx);
+        const rowNum = Math.floor(slotIdx / 15) + 1;
+        const colNum = (slotIdx % 15) + 1;
+        if (found) {
+          openReadOnlyCardZoom({
+            slotLabel: `第 ${rowNum} 排 第 ${colNum} 格`,
+            authorName: showNames ? (found.authorName || '') : '',
+            wishContent: found.wishContent || ''
+          });
+        } else {
+          openReadOnlyCardZoom({
+            slotLabel: `第 ${rowNum} 排 第 ${colNum} 格`,
+            authorName: '',
+            wishContent: 'SXHS 藍色水滴祈福卡（福添沾厚澤・平安順心）'
+          });
+        }
+        return;
+      }
       openCardZoomModal(slotIdx);
     });
     loaderBar.style.width = '100%';
@@ -1007,11 +1029,24 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function openReadOnlyCardZoom({ slotLabel = '誠心祈福御守', authorName = '', wishContent = '' }) {
+    if (!cardZoomModal) return;
+    activeZoomSlotIndex = null;
+    cardZoomModal.classList.add('readonly-zoom');
+    zoomSlotLabel.textContent = slotLabel;
+    const displayText = authorName ? `${authorName}：${wishContent}` : wishContent;
+    zoomWishPreview.textContent = displayText || '福添沾厚澤・平安順心';
+    zoomNameInput.value = authorName || '';
+    zoomWishInput.value = wishContent || '';
+    cardZoomModal.classList.remove('hidden');
+  }
+
   function openCardZoomModal(slotIdx) {
     const slots = Temple3D.getBlessingSlots();
     const slot = slots[slotIdx];
     if (!slot) return;
 
+    cardZoomModal.classList.remove('readonly-zoom');
     const wishItem = hostState.wishes.find((w) => w.slotIndex === slotIdx);
     activeZoomSlotIndex = slotIdx;
     const rowNum = Math.floor(slotIdx / 15) + 1;
@@ -1778,11 +1813,21 @@ document.addEventListener('DOMContentLoaded', () => {
     }).join('');
 
     participantsListEl.querySelectorAll('.btn-del-participant-wish').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
         const slotIdx = parseInt(btn.dataset.slot, 10);
         if (!Number.isNaN(slotIdx)) {
           removeHostWishBySlot(slotIdx);
           showToast('已從大屏移除該筆祈福卡');
+        }
+      });
+    });
+
+    participantsListEl.querySelectorAll('.participant-row').forEach((row) => {
+      row.addEventListener('click', () => {
+        const slotIdx = parseInt(row.dataset.slot, 10);
+        if (!Number.isNaN(slotIdx)) {
+          openCardZoomModal(slotIdx);
         }
       });
     });
@@ -2035,22 +2080,25 @@ document.addEventListener('DOMContentLoaded', () => {
       const itemsHtml = [];
 
       // 先顯示自己送出的傳送狀態
-      myPendingAndSent.slice().reverse().forEach((entry) => {
+      myPendingAndSent.slice().reverse().forEach((entry, idx) => {
         let statusHtml = '<span class="feed-status sending"><i class="fa-solid fa-spinner fa-spin"></i> 傳送中</span>';
+        let slotText = '誠心祈福御守';
         if (entry.status === 'acked') {
           const rowNum = Math.floor(entry.slotIndex / 15) + 1;
           const colNum = (entry.slotIndex % 15) + 1;
+          slotText = `第 ${rowNum} 排 第 ${colNum} 格`;
           statusHtml = `<span class="feed-status acked"><i class="fa-solid fa-circle-check"></i> 已掛上 ${rowNum}-${colNum}</span>`;
         } else if (entry.status === 'failed') {
           statusHtml = '<span class="feed-status failed"><i class="fa-solid fa-circle-xmark"></i> 傳送失敗</span>';
         }
         itemsHtml.push(`
-          <div class="student-feed-item mine">
+          <div class="student-feed-item mine clickable-feed-card" data-kind="mine" data-slot-label="${escapeHtml(slotText)}" data-author="${escapeHtml(studentNameInput ? studentNameInput.value.trim() : '')}" data-wish="${escapeHtml(entry.wishText)}" data-idx="${idx}">
             <div class="feed-item-top">
               <span class="feed-tag-mine"><i class="fa-solid fa-star"></i> 我的許願</span>
               ${statusHtml}
             </div>
             <p class="feed-item-text">${escapeHtml(entry.wishText)}</p>
+            <span class="feed-view-hint"><i class="fa-solid fa-magnifying-glass-plus"></i> 點開看小卡</span>
           </div>
         `);
       });
@@ -2061,10 +2109,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const display = formatDisplayWish(w, showNames);
         const rowNum = Math.floor(w.slotIndex / 15) + 1;
         const colNum = (w.slotIndex % 15) + 1;
+        const slotText = `第 ${rowNum} 排 第 ${colNum} 格`;
+        const authorForZoom = showNames ? (w.authorName || '') : '';
         itemsHtml.push(`
-          <div class="student-feed-item">
+          <div class="student-feed-item clickable-feed-card" data-kind="wall" data-slot-label="${escapeHtml(slotText)}" data-author="${escapeHtml(authorForZoom)}" data-wish="${escapeHtml(w.wishContent || '')}">
             <div class="feed-item-top">
               <span class="feed-pos"><i class="fa-solid fa-droplet"></i> 祈福牆 ${rowNum}-${colNum}</span>
+              <span class="feed-view-hint"><i class="fa-solid fa-magnifying-glass-plus"></i> 點開看小卡</span>
             </div>
             <p class="feed-item-text">${escapeHtml(display)}</p>
           </div>
@@ -2079,6 +2130,15 @@ document.addEventListener('DOMContentLoaded', () => {
         `;
       } else {
         studentMyWishesEl.innerHTML = itemsHtml.join('');
+        studentMyWishesEl.querySelectorAll('.clickable-feed-card').forEach((cardEl) => {
+          cardEl.addEventListener('click', () => {
+            openReadOnlyCardZoom({
+              slotLabel: cardEl.dataset.slotLabel || '誠心祈福御守',
+              authorName: cardEl.dataset.author || '',
+              wishContent: cardEl.dataset.wish || ''
+            });
+          });
+        });
       }
     }
 

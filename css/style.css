@@ -1623,6 +1623,42 @@ html, body {
   display: none !important;
 }
 
+/* ===== 唯讀小卡放大檢視與可點擊卡片樣式 ===== */
+.modal-backdrop.readonly-zoom .form-group,
+.modal-backdrop.readonly-zoom .offering-footer-actions {
+  display: none;
+}
+
+.participant-row {
+  cursor: pointer;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.participant-row:hover {
+  background: rgba(244, 196, 93, 0.1);
+  border-color: rgba(244, 196, 93, 0.4);
+}
+
+.clickable-feed-card {
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.18s ease, background 0.18s ease;
+}
+
+.clickable-feed-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(244, 196, 93, 0.55);
+  background: rgba(244, 196, 93, 0.12);
+}
+
+.feed-view-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  color: var(--gold-bright);
+  opacity: 0.88;
+}
+
 /* ===== 吉祥物觸控防誤捲動與備用圖示 ===== */
 .mascot-container {
   touch-action: none;

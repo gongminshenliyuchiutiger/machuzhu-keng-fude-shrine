@@ -38,26 +38,82 @@ document.addEventListener('DOMContentLoaded', () => {
   const toastMsg = document.getElementById('toast-msg');
   const toastText = document.getElementById('toast-text');
 
+  // ===== 雙模式偵測 (?host=<roomId>) =====
+  const urlParams = new URLSearchParams(window.location.search);
+  const hostRoomParam = (urlParams.get('host') || '').trim();
+  const isParticipantMode = Boolean(hostRoomParam);
+  document.body.classList.add(isParticipantMode ? 'role-participant' : 'role-host');
+
+  // XSS 防護：所有使用者輸入文字渲染至 HTML 前必須跳脫
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // 兩段式確認按鈕輔助（取代原生 confirm，3 秒後自動復原）
+  function armTwoStepConfirm(btn, defaultHtml, confirmText, onConfirm) {
+    if (!btn) return;
+    let armed = false;
+    let timer = null;
+    btn.addEventListener('click', () => {
+      if (!armed) {
+        armed = true;
+        btn.classList.add('confirm-armed');
+        btn.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> <span>${escapeHtml(confirmText)}</span>`;
+        timer = setTimeout(() => {
+          armed = false;
+          btn.classList.remove('confirm-armed');
+          btn.innerHTML = defaultHtml;
+        }, 3000);
+        return;
+      }
+      if (timer) clearTimeout(timer);
+      armed = false;
+      btn.classList.remove('confirm-armed');
+      btn.innerHTML = defaultHtml;
+      onConfirm();
+    });
+  }
+
   let currentSpotIndex = 0;
   let showHotspots = false;
   hotspotsLayer.style.display = 'none';
   let isNight = false;
   let autoTourTimer = null;
   let hotspotElements = [];
+  let isSceneReady = false;
+
+  // 參與者模式立即顯示介面並隱藏全螢幕載入遮罩，避免空白等待
+  if (isParticipantMode) {
+    const participantShell = document.getElementById('participant-shell');
+    if (participantShell) participantShell.classList.remove('hidden');
+    loaderOverlay.classList.add('fade-out');
+  }
 
   // 模擬載入進度條
   loaderBar.style.width = '65%';
 
   // 初始化 3D 場景
   Temple3D.init(canvasContainer, () => {
-    loadBlessingsFromStorage();
+    isSceneReady = true;
+    if (!isParticipantMode) {
+      loadBlessingsFromStorage();
+      syncStateTo3D();
+    } else if (latestSyncedState) {
+      applySyncedStateTo3D(latestSyncedState);
+    }
     Temple3D.setOnCardClick((slotIdx) => {
+      if (isParticipantMode) return;
       openCardZoomModal(slotIdx);
     });
     loaderBar.style.width = '100%';
     setTimeout(() => {
       loaderOverlay.classList.add('fade-out');
-      selectSpot(0, false);
+      selectSpot(isParticipantMode ? 4 : 0, false);
     }, 350);
   });
 
@@ -224,10 +280,13 @@ document.addEventListener('DOMContentLoaded', () => {
   btnSubmitPray.addEventListener('click', () => {
     const name = wishNameInput.value.trim();
     const wish = wishTextInput.value.trim() || '平安順心・學業進步';
-    const fullText = name ? `${name}：${wish}` : wish;
-
-    Temple3D.addBlessingCard(fullText);
-    saveBlessingsToStorage();
+    addHostWish({
+      authorName: name,
+      wishContent: wish,
+      participantId: 'host',
+      msgId: `host_${Date.now().toString(36)}`
+    });
+    if (isSceneReady) Temple3D.focusSpot(4);
     prayModal.classList.add('hidden');
     wishTextInput.value = '';
     showToast('已誠心奉香！您的水滴祈福卡已掛上 3D 祈福牆');
@@ -245,24 +304,30 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  let toastTimer = null;
   function showToast(message) {
     toastText.textContent = message;
     toastMsg.classList.remove('hidden');
-    setTimeout(() => {
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
       toastMsg.classList.add('hidden');
     }, 3500);
   }
 
-  // ===== 祈福卡牆管理（編輯、刪除、拖曳換位、放大檢視、匯出/匯入） =====
+  // ===== 祈福卡牆管理與單一資料真相（含版本號、隱私姓名切換、即時同步） =====
   const STORAGE_KEY = 'mazhukeng_blessings_v1';
+  const STATE_SESSION_KEY = 'mazhukeng_host_state_v1';
   const btnWallManage = document.getElementById('btn-wall-manage');
   const wallModal = document.getElementById('wall-modal');
   const btnCloseWall = document.getElementById('btn-close-wall');
   const wallGridEl = document.getElementById('wall-grid');
   const btnToggleSwap = document.getElementById('btn-toggle-swap');
   const swapModeLabel = document.getElementById('swap-mode-label');
+  const btnToggleNames = document.getElementById('btn-toggle-names');
+  const namesModeLabel = document.getElementById('names-mode-label');
   const btnExportWishes = document.getElementById('btn-export-wishes');
   const btnImportWishes = document.getElementById('btn-import-wishes');
+  const btnClearAllWishes = document.getElementById('btn-clear-all-wishes');
   const importWishesFile = document.getElementById('import-wishes-file');
 
   const cardZoomModal = document.getElementById('card-zoom-modal');
@@ -279,6 +344,70 @@ document.addEventListener('DOMContentLoaded', () => {
   let swapMode = false;
   let swapSourceIndex = null;
   let dragSourceIndex = null;
+
+  let hostManager = null;
+  let latestSyncedState = null;
+
+  // 主控端唯一狀態真相
+  const hostState = {
+    version: 1,
+    showNames: false,
+    wishes: [] // { slotIndex, wishContent, authorName, msgId, participantId, timestamp }
+  };
+
+  function splitLegacyWishText(text) {
+    const raw = String(text || '').trim();
+    const sepIdx = raw.indexOf('：') !== -1 ? raw.indexOf('：') : raw.indexOf(':');
+    if (sepIdx > 0 && sepIdx <= 14) {
+      return {
+        authorName: raw.slice(0, sepIdx).trim(),
+        wishContent: raw.slice(sepIdx + 1).trim() || raw
+      };
+    }
+    return { authorName: '', wishContent: raw };
+  }
+
+  function formatDisplayWish(item, showNames) {
+    if (!item) return '';
+    const content = item.wishContent || '';
+    const name = item.authorName || '';
+    return showNames && name ? `${name}：${content}` : content;
+  }
+
+  function build3DImportItems(wishes, showNames) {
+    return (wishes || []).map((w) => ({
+      slotIndex: w.slotIndex,
+      wishText: formatDisplayWish(w, showNames)
+    }));
+  }
+
+  function syncStateTo3D() {
+    if (!isSceneReady) return;
+    Temple3D.importBlessings(build3DImportItems(hostState.wishes, hostState.showNames));
+  }
+
+  function applySyncedStateTo3D(state) {
+    if (!isSceneReady || !state) return;
+    Temple3D.importBlessings(build3DImportItems(state.wishes || [], Boolean(state.showNames)));
+  }
+
+  function updateNamesToggleUI() {
+    if (namesModeLabel) {
+      namesModeLabel.textContent = hostState.showNames ? '姓名標籤：顯示' : '姓名標籤：隱藏';
+    }
+    if (btnToggleNames) {
+      btnToggleNames.classList.toggle('active', hostState.showNames);
+      const icon = btnToggleNames.querySelector('i');
+      if (icon) icon.className = hostState.showNames ? 'fa-solid fa-eye' : 'fa-solid fa-user-secret';
+    }
+    const modalToggleBtn = document.getElementById('btn-modal-toggle-names');
+    if (modalToggleBtn) {
+      modalToggleBtn.classList.toggle('active', hostState.showNames);
+      modalToggleBtn.innerHTML = hostState.showNames
+        ? '<i class="fa-solid fa-eye"></i> <span>大屏顯示姓名：開啟</span>'
+        : '<i class="fa-solid fa-eye-slash"></i> <span>大屏顯示姓名：關閉</span>';
+    }
+  }
 
   // 繪製並匯出 1080x1080 正方形單張祈福小卡 PNG 圖片
   function exportSquareBlessingCardImage({ name = '', wish = '', slotLabel = '誠心祈福御守' }) {
@@ -722,25 +851,159 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 'image/png');
   }
 
+  function getHostStateSnapshot() {
+    return {
+      version: hostState.version,
+      showNames: hostState.showNames,
+      wishes: hostState.wishes.map((w) => ({ ...w }))
+    };
+  }
+
   function saveBlessingsToStorage() {
+    const snap = getHostStateSnapshot();
     try {
-      const data = Temple3D.exportBlessings();
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch (err) {
+      sessionStorage.setItem(STATE_SESSION_KEY, JSON.stringify(snap));
+    } catch (_) {
+      // 忽略 sessionStorage 配額限制
+    }
+    try {
+      const compatData = snap.wishes.map((w) => ({
+        slotIndex: w.slotIndex,
+        wishText: w.authorName ? `${w.authorName}：${w.wishContent}` : w.wishContent,
+        authorName: w.authorName,
+        wishContent: w.wishContent,
+        msgId: w.msgId,
+        participantId: w.participantId,
+        timestamp: w.timestamp
+      }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(compatData));
+    } catch (_) {
       // 忽略瀏覽器儲存限制
     }
   }
 
+  function normalizeImportedItems(items) {
+    if (!Array.isArray(items)) return [];
+    const totalSlots = 45;
+    const used = new Set();
+    const result = [];
+    items.forEach((item, i) => {
+      if (!item) return;
+      let wishContent = String(item.wishContent || '').trim();
+      let authorName = String(item.authorName || '').trim();
+      if (!wishContent && item.wishText) {
+        const parsed = splitLegacyWishText(item.wishText);
+        authorName = parsed.authorName;
+        wishContent = parsed.wishContent;
+      }
+      if (!wishContent) return;
+      let idx = typeof item.slotIndex === 'number' && item.slotIndex >= 0 && item.slotIndex < totalSlots
+        ? item.slotIndex
+        : i % totalSlots;
+      while (used.has(idx) && used.size < totalSlots) {
+        idx = (idx + 1) % totalSlots;
+      }
+      used.add(idx);
+      result.push({
+        slotIndex: idx,
+        wishContent: wishContent.slice(0, 60),
+        authorName: authorName.slice(0, 16),
+        msgId: item.msgId || `imp_${i}_${Date.now().toString(36)}`,
+        participantId: item.participantId || 'import',
+        timestamp: item.timestamp || Date.now()
+      });
+    });
+    return result;
+  }
+
   function loadBlessingsFromStorage() {
     try {
+      const sessRaw = sessionStorage.getItem(STATE_SESSION_KEY);
+      if (sessRaw) {
+        const parsed = JSON.parse(sessRaw);
+        if (parsed && Array.isArray(parsed.wishes)) {
+          hostState.version = typeof parsed.version === 'number' ? parsed.version : 1;
+          hostState.showNames = Boolean(parsed.showNames);
+          hostState.wishes = normalizeImportedItems(parsed.wishes);
+          updateNamesToggleUI();
+          return;
+        }
+      }
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return;
       const items = JSON.parse(raw);
       if (Array.isArray(items) && items.length > 0) {
-        Temple3D.importBlessings(items);
+        hostState.wishes = normalizeImportedItems(items);
+        updateNamesToggleUI();
       }
-    } catch (err) {
+    } catch (_) {
       // 忽略損毀資料
+    }
+  }
+
+  function findNextAvailableSlotIndex() {
+    const slots = Temple3D.getBlessingSlots();
+    const total = slots.length || 45;
+    const occupied = new Set(hostState.wishes.map((w) => w.slotIndex));
+    for (let i = 0; i < total; i += 1) {
+      if (!occupied.has(i)) return i;
+    }
+    // 若 45 格已滿，覆蓋最舊的一張
+    if (hostState.wishes.length > 0) {
+      const oldest = hostState.wishes.shift();
+      return oldest.slotIndex;
+    }
+    return 0;
+  }
+
+  function commitHostState(shouldBroadcast = true) {
+    hostState.version += 1;
+    saveBlessingsToStorage();
+    syncStateTo3D();
+    updateHostCountersUI();
+    if (wallModal && !wallModal.classList.contains('hidden')) {
+      renderWallGrid();
+    }
+    if (participantsModal && !participantsModal.classList.contains('hidden')) {
+      renderParticipantsList();
+    }
+    if (shouldBroadcast && hostManager) {
+      hostManager.broadcastState();
+    }
+  }
+
+  function addHostWish({ authorName = '', wishContent = '', participantId = '', msgId = '' }) {
+    const cleanContent = String(wishContent || '').trim().slice(0, 60) || '平安順心・學業進步';
+    const cleanName = String(authorName || '').trim().slice(0, 16);
+    const slotIndex = findNextAvailableSlotIndex();
+    const entry = {
+      slotIndex,
+      wishContent: cleanContent,
+      authorName: cleanName,
+      msgId: msgId || `w_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      participantId: participantId || 'local',
+      timestamp: Date.now()
+    };
+    hostState.wishes = hostState.wishes.filter((w) => w.slotIndex !== slotIndex);
+    hostState.wishes.push(entry);
+    commitHostState(true);
+    return entry;
+  }
+
+  function moveHostWishSlot(fromIdx, toIdx) {
+    if (fromIdx === toIdx) return;
+    const fromWish = hostState.wishes.find((w) => w.slotIndex === fromIdx);
+    const toWish = hostState.wishes.find((w) => w.slotIndex === toIdx);
+    if (fromWish) fromWish.slotIndex = toIdx;
+    if (toWish) toWish.slotIndex = fromIdx;
+    commitHostState(true);
+  }
+
+  function removeHostWishBySlot(slotIdx) {
+    const before = hostState.wishes.length;
+    hostState.wishes = hostState.wishes.filter((w) => w.slotIndex !== slotIdx);
+    if (hostState.wishes.length !== before) {
+      commitHostState(true);
     }
   }
 
@@ -749,32 +1012,27 @@ document.addEventListener('DOMContentLoaded', () => {
     const slot = slots[slotIdx];
     if (!slot) return;
 
+    const wishItem = hostState.wishes.find((w) => w.slotIndex === slotIdx);
     activeZoomSlotIndex = slotIdx;
     const rowNum = Math.floor(slotIdx / 15) + 1;
     const colNum = (slotIdx % 15) + 1;
     zoomSlotLabel.textContent = `第 ${rowNum} 排 第 ${colNum} 格`;
 
-    const displayText = slot.isUser && slot.wishText
-      ? slot.wishText
+    const displayText = wishItem
+      ? formatDisplayWish(wishItem, true)
       : slot.hasCard
         ? 'SXHS 藍色水滴祈福卡（可編輯寫入您的願望）'
         : '空掛位（輸入願望即可掛上此處）';
 
     zoomWishPreview.textContent = displayText;
-    if (slot.isUser && slot.wishText) {
-      const sepIdx = slot.wishText.indexOf('：') !== -1 ? slot.wishText.indexOf('：') : slot.wishText.indexOf(':');
-      if (sepIdx !== -1) {
-        zoomNameInput.value = slot.wishText.slice(0, sepIdx).trim();
-        zoomWishInput.value = slot.wishText.slice(sepIdx + 1).trim();
-      } else {
-        zoomNameInput.value = '';
-        zoomWishInput.value = slot.wishText;
-      }
+    if (wishItem) {
+      zoomNameInput.value = wishItem.authorName || '';
+      zoomWishInput.value = wishItem.wishContent || '';
     } else {
       zoomNameInput.value = '';
       zoomWishInput.value = '';
     }
-    btnDeleteCard.disabled = !slot.hasCard;
+    btnDeleteCard.disabled = !wishItem && !slot.hasCard;
     cardZoomModal.classList.remove('hidden');
   }
 
@@ -784,30 +1042,31 @@ document.addEventListener('DOMContentLoaded', () => {
     wallGridEl.innerHTML = '';
 
     slots.forEach((slot) => {
+      const wishItem = hostState.wishes.find((w) => w.slotIndex === slot.index);
       const cell = document.createElement('div');
       cell.className = 'wall-slot';
-      if (slot.hasCard) cell.classList.add('has-card');
-      if (slot.isUser) cell.classList.add('is-user');
+      if (slot.hasCard || wishItem) cell.classList.add('has-card');
+      if (wishItem) cell.classList.add('is-user');
       if (swapSourceIndex === slot.index) cell.classList.add('swap-selected');
-      cell.draggable = slot.hasCard;
+      cell.draggable = Boolean(slot.hasCard || wishItem);
 
       const rowNum = slot.row + 1;
       const colNum = slot.col + 1;
-      const labelText = slot.isUser
-        ? slot.wishText
+      const labelText = wishItem
+        ? formatDisplayWish(wishItem, hostState.showNames)
         : slot.hasCard
           ? '預設祈福卡'
           : '空位';
 
       cell.innerHTML = `
         <span class="wall-slot-pos">${rowNum}-${colNum}</span>
-        <i class="fa-solid ${slot.hasCard ? 'fa-droplet' : 'fa-plus'} wall-slot-icon"></i>
-        <span class="wall-slot-text">${labelText}</span>
+        <i class="fa-solid ${(slot.hasCard || wishItem) ? 'fa-droplet' : 'fa-plus'} wall-slot-icon"></i>
+        <span class="wall-slot-text">${escapeHtml(labelText)}</span>
       `;
 
       // 桌機拖曳換位
       cell.addEventListener('dragstart', (e) => {
-        if (!slot.hasCard) {
+        if (!slot.hasCard && !wishItem) {
           e.preventDefault();
           return;
         }
@@ -828,8 +1087,7 @@ document.addEventListener('DOMContentLoaded', () => {
         e.preventDefault();
         cell.classList.remove('drag-over');
         if (dragSourceIndex !== null && dragSourceIndex !== slot.index) {
-          Temple3D.moveBlessingSlot(dragSourceIndex, slot.index);
-          saveBlessingsToStorage();
+          moveHostWishSlot(dragSourceIndex, slot.index);
           renderWallGrid();
           showToast('已更換祈福卡位置！');
         }
@@ -840,7 +1098,7 @@ document.addEventListener('DOMContentLoaded', () => {
       cell.addEventListener('click', () => {
         if (swapMode) {
           if (swapSourceIndex === null) {
-            if (!slot.hasCard) {
+            if (!slot.hasCard && !wishItem) {
               showToast('請先點選一張有祈福卡的格子');
               return;
             }
@@ -849,8 +1107,7 @@ document.addEventListener('DOMContentLoaded', () => {
             showToast('請再點選目標位置以完成換位');
           } else {
             if (swapSourceIndex !== slot.index) {
-              Temple3D.moveBlessingSlot(swapSourceIndex, slot.index);
-              saveBlessingsToStorage();
+              moveHostWishSlot(swapSourceIndex, slot.index);
               showToast('已完成祈福卡換位！');
             }
             swapSourceIndex = null;
@@ -886,13 +1143,41 @@ document.addEventListener('DOMContentLoaded', () => {
       renderWallGrid();
     });
 
+    if (btnToggleNames) {
+      btnToggleNames.addEventListener('click', () => {
+        hostState.showNames = !hostState.showNames;
+        updateNamesToggleUI();
+        commitHostState(true);
+        showToast(hostState.showNames ? '已在大屏顯示祈福人姓名標籤' : '已切換為匿名顯示（保護隱私）');
+      });
+    }
+
+    if (btnClearAllWishes) {
+      armTwoStepConfirm(
+        btnClearAllWishes,
+        '<i class="fa-solid fa-trash-can"></i> <span>全部清空</span>',
+        '再點一次確認清空',
+        () => {
+          hostState.wishes = [];
+          commitHostState(true);
+          showToast('已清空全部使用者祈福卡');
+        }
+      );
+    }
+
     btnExportWishes.addEventListener('click', () => {
-      const data = Temple3D.exportBlessings();
-      if (!data.length) {
+      if (!hostState.wishes.length) {
         showToast('目前尚無使用者自訂祈福願望可匯出');
         return;
       }
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const exportPayload = hostState.wishes.map((w) => ({
+        slotIndex: w.slotIndex,
+        wishText: w.authorName ? `${w.authorName}：${w.wishContent}` : w.wishContent,
+        authorName: w.authorName,
+        wishContent: w.wishContent,
+        timestamp: w.timestamp
+      }));
+      const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -901,7 +1186,7 @@ document.addEventListener('DOMContentLoaded', () => {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      showToast(`已匯出 ${data.length} 筆祈福願望！`);
+      showToast(`已匯出 ${exportPayload.length} 筆祈福願望！`);
     });
 
     btnImportWishes.addEventListener('click', () => {
@@ -917,12 +1202,11 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
           const parsed = JSON.parse(String(reader.result));
           if (!Array.isArray(parsed)) throw new Error('格式不符');
-          Temple3D.importBlessings(parsed);
-          saveBlessingsToStorage();
-          renderWallGrid();
+          hostState.wishes = normalizeImportedItems(parsed);
+          commitHostState(true);
           selectSpot(4, false);
-          showToast(`已成功匯入 ${parsed.length} 筆祈福願望！`);
-        } catch (err) {
+          showToast(`已成功匯入 ${hostState.wishes.length} 筆祈福願望！`);
+        } catch (_) {
           showToast('匯入失敗：請確認為正確的願望 JSON 檔案');
         }
       };
@@ -957,18 +1241,33 @@ document.addEventListener('DOMContentLoaded', () => {
         showToast('請輸入祈福心願，或點擊「刪除此卡」移除');
         return;
       }
-      const nextText = name ? `${name}：${wish}` : wish;
-      Temple3D.setBlessingSlot(activeZoomSlotIndex, nextText, true);
-      saveBlessingsToStorage();
-      renderWallGrid();
+      const existing = hostState.wishes.find((w) => w.slotIndex === activeZoomSlotIndex);
+      if (existing) {
+        existing.authorName = name.slice(0, 16);
+        existing.wishContent = wish.slice(0, 60);
+      } else {
+        hostState.wishes.push({
+          slotIndex: activeZoomSlotIndex,
+          authorName: name.slice(0, 16),
+          wishContent: wish.slice(0, 60),
+          msgId: `edit_${Date.now().toString(36)}`,
+          participantId: 'host',
+          timestamp: Date.now()
+        });
+      }
+      commitHostState(true);
       cardZoomModal.classList.add('hidden');
       showToast('已更新並同步至 3D 祈福牆！');
     });
 
     btnDeleteCard.addEventListener('click', () => {
       if (activeZoomSlotIndex === null) return;
-      Temple3D.removeBlessingSlot(activeZoomSlotIndex);
-      saveBlessingsToStorage();
+      const existsInHost = hostState.wishes.some((w) => w.slotIndex === activeZoomSlotIndex);
+      if (existsInHost) {
+        removeHostWishBySlot(activeZoomSlotIndex);
+      } else {
+        Temple3D.removeBlessingSlot(activeZoomSlotIndex);
+      }
       renderWallGrid();
       cardZoomModal.classList.add('hidden');
       showToast('已從祈福牆移除該張祈福卡');
@@ -1320,4 +1619,597 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }, { passive: true });
   window.addEventListener('touchend', endDrag);
+
+  // ===== 主控端：掃碼懸浮球、可拖曳 QR 小卡、參與名單與即時廣播 =====
+  const HOST_ROOM_KEY = 'mazhukeng_host_room_id';
+  const FILE_ORIGIN_KEY = 'mazhukeng_file_origin';
+
+  const scanFab = document.getElementById('scan-fab');
+  const scanFabBadge = document.getElementById('scan-fab-badge');
+  const scanFabBubble = document.getElementById('scan-fab-bubble');
+  const qrFloatCard = document.getElementById('qr-float-card');
+  const qrCardDragHandle = document.getElementById('qr-card-drag-handle');
+  const qrCodeBox = document.getElementById('qr-code-box');
+  const qrRoomCodeEl = document.getElementById('qr-room-code');
+  const qrPeerCountEl = document.getElementById('qr-peer-count');
+  const qrWishCountEl = document.getElementById('qr-wish-count');
+  const btnQrClose = document.getElementById('btn-qr-close');
+  const btnQrResize = document.getElementById('btn-qr-resize');
+  const btnQrSizeToggle = document.getElementById('btn-qr-size-toggle');
+  const btnQrRoster = document.getElementById('btn-qr-roster');
+  const btnQrCopy = document.getElementById('btn-qr-copy');
+  const btnQrNewCode = document.getElementById('btn-qr-new-code');
+  const fileOriginWrap = document.getElementById('file-origin-wrap');
+  const fileOriginInput = document.getElementById('file-origin-input');
+  const btnApplyOrigin = document.getElementById('btn-apply-origin');
+
+  const participantsModal = document.getElementById('participants-modal');
+  const btnCloseParticipants = document.getElementById('btn-close-participants');
+  const participantsListEl = document.getElementById('participants-list');
+  const modalPeerCountEl = document.getElementById('modal-peer-count');
+  const modalWishCountEl = document.getElementById('modal-wish-count');
+  const btnModalToggleNames = document.getElementById('btn-modal-toggle-names');
+
+  function generateRoomCode() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    for (let i = 0; i < 6; i += 1) {
+      code += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return code;
+  }
+
+  function getOrCreateHostRoomId() {
+    try {
+      const saved = sessionStorage.getItem(HOST_ROOM_KEY);
+      if (saved) return saved;
+      const next = generateRoomCode();
+      sessionStorage.setItem(HOST_ROOM_KEY, next);
+      return next;
+    } catch (_) {
+      return generateRoomCode();
+    }
+  }
+
+  let hostRoomId = isParticipantMode ? hostRoomParam : getOrCreateHostRoomId();
+  let qrSizePx = 156;
+  let fabBubbleTimer = null;
+
+  function showFabBubble(text) {
+    if (!scanFabBubble) return;
+    scanFabBubble.textContent = text;
+    scanFabBubble.classList.remove('hidden');
+    if (fabBubbleTimer) clearTimeout(fabBubbleTimer);
+    fabBubbleTimer = setTimeout(() => {
+      scanFabBubble.classList.add('hidden');
+    }, 3200);
+  }
+
+  function getJoinUrl() {
+    if (window.location.protocol === 'file:') {
+      let base = '';
+      try {
+        base = localStorage.getItem(FILE_ORIGIN_KEY) || '';
+      } catch (_) {
+        base = '';
+      }
+      if (base) {
+        const cleanBase = base.trim().replace(/\/+$/, '');
+        if (/^https?:\/\//i.test(cleanBase)) {
+          return `${cleanBase}?host=${encodeURIComponent(hostRoomId)}`;
+        }
+      }
+      return `https://example.github.io/?host=${encodeURIComponent(hostRoomId)}`;
+    }
+    return `${window.location.origin}${window.location.pathname}?host=${encodeURIComponent(hostRoomId)}`;
+  }
+
+  function renderQRCode() {
+    if (!qrCodeBox || isParticipantMode) return;
+    qrCodeBox.innerHTML = '';
+    qrCodeBox.style.width = `${qrSizePx + 16}px`;
+    qrCodeBox.style.height = `${qrSizePx + 16}px`;
+    const joinUrl = getJoinUrl();
+    if (typeof window.QRCode === 'function') {
+      new window.QRCode(qrCodeBox, {
+        text: joinUrl,
+        width: qrSizePx,
+        height: qrSizePx,
+        colorDark: '#111827',
+        colorLight: '#ffffff',
+        correctLevel: window.QRCode.CorrectLevel.M
+      });
+    } else {
+      qrCodeBox.innerHTML = `<span class="qr-fallback-text">${escapeHtml(joinUrl)}</span>`;
+    }
+    if (qrRoomCodeEl) qrRoomCodeEl.textContent = hostRoomId;
+    if (btnQrSizeToggle) {
+      btnQrSizeToggle.innerHTML = qrSizePx > 160
+        ? '<i class="fa-solid fa-magnifying-glass-minus"></i> <span>縮小</span>'
+        : '<i class="fa-solid fa-magnifying-glass-plus"></i> <span>放大</span>';
+    }
+  }
+
+  function updateHostCountersUI() {
+    if (isParticipantMode) return;
+    const peerCount = hostManager ? hostManager.getPeerCount() : 0;
+    const wishCount = hostState.wishes.length;
+    if (qrPeerCountEl) qrPeerCountEl.textContent = String(peerCount);
+    if (qrWishCountEl) qrWishCountEl.textContent = String(wishCount);
+    if (modalPeerCountEl) modalPeerCountEl.textContent = String(peerCount);
+    if (modalWishCountEl) modalWishCountEl.textContent = String(wishCount);
+    if (scanFabBadge) scanFabBadge.textContent = String(wishCount > 0 ? wishCount : peerCount);
+  }
+
+  function renderParticipantsList() {
+    if (!participantsListEl) return;
+    updateHostCountersUI();
+    updateNamesToggleUI();
+    if (!hostState.wishes.length) {
+      participantsListEl.innerHTML = `
+        <div class="participants-empty">
+          <i class="fa-solid fa-inbox"></i> 目前尚無祈福紀錄，請讓學生掃碼加入！
+        </div>
+      `;
+      return;
+    }
+
+    const sorted = [...hostState.wishes].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    participantsListEl.innerHTML = sorted.map((w) => {
+      const rowNum = Math.floor(w.slotIndex / 15) + 1;
+      const colNum = (w.slotIndex % 15) + 1;
+      const timeStr = w.timestamp ? new Date(w.timestamp).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' }) : '';
+      const authorLabel = w.authorName ? escapeHtml(w.authorName) : '匿名祈福者';
+      return `
+        <div class="participant-row" data-slot="${w.slotIndex}">
+          <div class="participant-row-info">
+            <div class="participant-row-head">
+              <span class="participant-author"><i class="fa-solid fa-user"></i> ${authorLabel}</span>
+              <span class="participant-pos-tag">第 ${rowNum} 排 第 ${colNum} 格</span>
+              ${timeStr ? `<span class="participant-time">${escapeHtml(timeStr)}</span>` : ''}
+            </div>
+            <p class="participant-wish-body">${escapeHtml(w.wishContent)}</p>
+          </div>
+          <button type="button" class="secondary-btn compact danger-btn btn-del-participant-wish" data-slot="${w.slotIndex}" title="從大屏移除此卡">
+            <i class="fa-solid fa-trash-can"></i>
+          </button>
+        </div>
+      `;
+    }).join('');
+
+    participantsListEl.querySelectorAll('.btn-del-participant-wish').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const slotIdx = parseInt(btn.dataset.slot, 10);
+        if (!Number.isNaN(slotIdx)) {
+          removeHostWishBySlot(slotIdx);
+          showToast('已從大屏移除該筆祈福卡');
+        }
+      });
+    });
+  }
+
+  if (!isParticipantMode && window.RealtimeSync) {
+    // 檔案模式提示
+    if (window.location.protocol === 'file:' && fileOriginWrap) {
+      fileOriginWrap.classList.remove('hidden');
+      try {
+        const savedOrigin = localStorage.getItem(FILE_ORIGIN_KEY) || '';
+        if (savedOrigin && fileOriginInput) fileOriginInput.value = savedOrigin;
+      } catch (_) {}
+    }
+
+    if (btnApplyOrigin && fileOriginInput) {
+      btnApplyOrigin.addEventListener('click', () => {
+        const val = fileOriginInput.value.trim();
+        if (!/^https?:\/\//i.test(val)) {
+          showToast('請輸入有效的 https:// 或 http:// 網址');
+          return;
+        }
+        try {
+          localStorage.setItem(FILE_ORIGIN_KEY, val);
+        } catch (_) {}
+        renderQRCode();
+        showToast('已套用部署網址並更新 QR 條碼！');
+      });
+    }
+
+    // 啟動雙通道主控端連線
+    hostManager = window.RealtimeSync.createHostManager({
+      getRoomId: () => hostRoomId,
+      getStateSnapshot: () => getHostStateSnapshot(),
+      onPeerCountChange: () => {
+        updateHostCountersUI();
+      },
+      onReceiveWish: (data) => {
+        const entry = addHostWish({
+          authorName: data.name || '',
+          wishContent: data.wishText || '',
+          participantId: data.participantId || '',
+          msgId: data.msgId || ''
+        });
+        if (isSceneReady) Temple3D.focusSpot(4);
+        const who = entry.authorName ? entry.authorName : '同學';
+        showToast(`收到「${who}」的新祈福卡，已掛上 3D 祈福牆！`);
+        showFabBubble(`收到 ${who} 的祈福`);
+        return {
+          slotIndex: entry.slotIndex,
+          version: hostState.version
+        };
+      }
+    });
+
+    // 將已儲存的 msgId 標記為已處理
+    hostState.wishes.forEach((w) => {
+      if (w.msgId) hostManager.markMsgProcessed(w.msgId);
+    });
+    hostManager.start();
+    updateHostCountersUI();
+
+    // 懸浮球與浮動小卡開關
+    if (scanFab && qrFloatCard) {
+      scanFab.addEventListener('click', () => {
+        const willShow = qrFloatCard.classList.contains('hidden');
+        qrFloatCard.classList.toggle('hidden', !willShow);
+        if (willShow) {
+          renderQRCode();
+          updateHostCountersUI();
+        }
+      });
+    }
+    if (btnQrClose && qrFloatCard) {
+      btnQrClose.addEventListener('click', () => {
+        qrFloatCard.classList.add('hidden');
+      });
+    }
+
+    function toggleQrSize() {
+      qrSizePx = qrSizePx > 160 ? 156 : 236;
+      renderQRCode();
+    }
+    if (btnQrResize) btnQrResize.addEventListener('click', toggleQrSize);
+    if (btnQrSizeToggle) btnQrSizeToggle.addEventListener('click', toggleQrSize);
+    if (qrCodeBox) qrCodeBox.addEventListener('click', toggleQrSize);
+
+    if (btnQrCopy) {
+      btnQrCopy.addEventListener('click', async () => {
+        const url = getJoinUrl();
+        try {
+          await navigator.clipboard.writeText(url);
+          showToast('已複製學生掃碼加入連結！');
+        } catch (_) {
+          const tmp = document.createElement('textarea');
+          tmp.value = url;
+          document.body.appendChild(tmp);
+          tmp.select();
+          document.execCommand('copy');
+          document.body.removeChild(tmp);
+          showToast('已複製學生掃碼加入連結！');
+        }
+      });
+    }
+
+    if (btnQrNewCode) {
+      armTwoStepConfirm(
+        btnQrNewCode,
+        '<i class="fa-solid fa-arrows-rotate"></i> <span>換代碼</span>',
+        '再點確認',
+        async () => {
+          hostRoomId = generateRoomCode();
+          try {
+            sessionStorage.setItem(HOST_ROOM_KEY, hostRoomId);
+          } catch (_) {}
+          renderQRCode();
+          await hostManager.restartWithNewRoom();
+          showToast(`已更換為新房間代碼：${hostRoomId}`);
+        }
+      );
+    }
+
+    // 浮動小卡標題列拖曳（滑鼠 + 觸控）
+    if (qrCardDragHandle && qrFloatCard) {
+      let qrDragging = false;
+      let qrOffsetX = 0;
+      let qrOffsetY = 0;
+
+      function startQrDrag(clientX, clientY) {
+        qrDragging = true;
+        const rect = qrFloatCard.getBoundingClientRect();
+        qrOffsetX = clientX - rect.left;
+        qrOffsetY = clientY - rect.top;
+        qrFloatCard.style.right = 'auto';
+        qrFloatCard.style.bottom = 'auto';
+        qrFloatCard.style.left = `${rect.left}px`;
+        qrFloatCard.style.top = `${rect.top}px`;
+      }
+
+      function moveQrDrag(clientX, clientY) {
+        if (!qrDragging) return;
+        const maxW = window.innerWidth - qrFloatCard.offsetWidth;
+        const maxH = window.innerHeight - qrFloatCard.offsetHeight;
+        const nextX = Math.max(8, Math.min(clientX - qrOffsetX, Math.max(8, maxW)));
+        const nextY = Math.max(8, Math.min(clientY - qrOffsetY, Math.max(8, maxH)));
+        qrFloatCard.style.left = `${nextX}px`;
+        qrFloatCard.style.top = `${nextY}px`;
+      }
+
+      function endQrDrag() {
+        qrDragging = false;
+      }
+
+      qrCardDragHandle.addEventListener('mousedown', (e) => {
+        if (e.target.closest('button')) return;
+        e.preventDefault();
+        startQrDrag(e.clientX, e.clientY);
+      });
+      window.addEventListener('mousemove', (e) => moveQrDrag(e.clientX, e.clientY));
+      window.addEventListener('mouseup', endQrDrag);
+
+      qrCardDragHandle.addEventListener('touchstart', (e) => {
+        if (e.target.closest('button')) return;
+        if (e.touches.length > 0) startQrDrag(e.touches[0].clientX, e.touches[0].clientY);
+      }, { passive: true });
+      window.addEventListener('touchmove', (e) => {
+        if (qrDragging && e.touches.length > 0) moveQrDrag(e.touches[0].clientX, e.touches[0].clientY);
+      }, { passive: true });
+      window.addEventListener('touchend', endQrDrag);
+    }
+
+    // 參與名單彈窗
+    if (btnQrRoster && participantsModal) {
+      btnQrRoster.addEventListener('click', () => {
+        renderParticipantsList();
+        participantsModal.classList.remove('hidden');
+      });
+    }
+    if (btnCloseParticipants && participantsModal) {
+      btnCloseParticipants.addEventListener('click', () => participantsModal.classList.add('hidden'));
+      participantsModal.addEventListener('click', (e) => {
+        if (e.target === participantsModal) participantsModal.classList.add('hidden');
+      });
+    }
+    if (btnModalToggleNames) {
+      btnModalToggleNames.addEventListener('click', () => {
+        hostState.showNames = !hostState.showNames;
+        updateNamesToggleUI();
+        commitHostState(true);
+        showToast(hostState.showNames ? '已在大屏顯示祈福人姓名標籤' : '已切換為匿名顯示（保護隱私）');
+      });
+    }
+  }
+
+  // ===== 參與者端（學生手機掃碼）邏輯 =====
+  if (isParticipantMode && window.RealtimeSync) {
+    const STUDENT_ID_KEY = 'mazhukeng_participant_id';
+    const STUDENT_NAME_KEY = 'mazhukeng_student_name';
+
+    const connBadge = document.getElementById('student-conn-badge');
+    const btnReconnect = document.getElementById('btn-student-reconnect');
+    const btnNextStudent = document.getElementById('btn-next-student');
+    const studentNameInput = document.getElementById('student-name-input');
+    const studentWishInput = document.getElementById('student-wish-input');
+    const studentFormError = document.getElementById('student-form-error');
+    const btnStudentSubmit = document.getElementById('btn-student-submit');
+    const btnStudentExport = document.getElementById('btn-student-export');
+    const studentWallCountEl = document.getElementById('student-wall-count');
+    const studentMyWishesEl = document.getElementById('student-my-wishes');
+    const studentChips = document.querySelectorAll('.student-chip');
+    const btnToggle3DPreview = document.getElementById('btn-toggle-3d-preview');
+    const btnBackToWishForm = document.getElementById('btn-back-to-wish-form');
+    const participantShell = document.getElementById('participant-shell');
+
+    function createParticipantId() {
+      return `stu_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    }
+
+    let participantId = '';
+    try {
+      participantId = sessionStorage.getItem(STUDENT_ID_KEY) || createParticipantId();
+      sessionStorage.setItem(STUDENT_ID_KEY, participantId);
+      const savedName = sessionStorage.getItem(STUDENT_NAME_KEY) || '';
+      if (studentNameInput && savedName) studentNameInput.value = savedName;
+    } catch (_) {
+      participantId = createParticipantId();
+    }
+
+    let clientVersion = 0;
+    const myPendingAndSent = []; // { msgId, wishText, status: 'sending'|'acked'|'failed', slotIndex }
+
+    function setStudentFormError(msg) {
+      if (!studentFormError) return;
+      if (!msg) {
+        studentFormError.classList.add('hidden');
+        return;
+      }
+      const span = studentFormError.querySelector('span');
+      if (span) span.textContent = msg;
+      studentFormError.classList.remove('hidden');
+    }
+
+    function renderStudentFeed() {
+      if (!studentMyWishesEl) return;
+      const syncedWishes = latestSyncedState && Array.isArray(latestSyncedState.wishes)
+        ? latestSyncedState.wishes
+        : [];
+      if (studentWallCountEl) studentWallCountEl.textContent = String(syncedWishes.length);
+
+      const itemsHtml = [];
+
+      // 先顯示自己送出的傳送狀態
+      myPendingAndSent.slice().reverse().forEach((entry) => {
+        let statusHtml = '<span class="feed-status sending"><i class="fa-solid fa-spinner fa-spin"></i> 傳送中</span>';
+        if (entry.status === 'acked') {
+          const rowNum = Math.floor(entry.slotIndex / 15) + 1;
+          const colNum = (entry.slotIndex % 15) + 1;
+          statusHtml = `<span class="feed-status acked"><i class="fa-solid fa-circle-check"></i> 已掛上 ${rowNum}-${colNum}</span>`;
+        } else if (entry.status === 'failed') {
+          statusHtml = '<span class="feed-status failed"><i class="fa-solid fa-circle-xmark"></i> 傳送失敗</span>';
+        }
+        itemsHtml.push(`
+          <div class="student-feed-item mine">
+            <div class="feed-item-top">
+              <span class="feed-tag-mine"><i class="fa-solid fa-star"></i> 我的許願</span>
+              ${statusHtml}
+            </div>
+            <p class="feed-item-text">${escapeHtml(entry.wishText)}</p>
+          </div>
+        `);
+      });
+
+      // 再顯示大屏最新公開祈福（尊重教師隱私設定 showNames）
+      const showNames = Boolean(latestSyncedState && latestSyncedState.showNames);
+      syncedWishes.slice().reverse().slice(0, 12).forEach((w) => {
+        const display = formatDisplayWish(w, showNames);
+        const rowNum = Math.floor(w.slotIndex / 15) + 1;
+        const colNum = (w.slotIndex % 15) + 1;
+        itemsHtml.push(`
+          <div class="student-feed-item">
+            <div class="feed-item-top">
+              <span class="feed-pos"><i class="fa-solid fa-droplet"></i> 祈福牆 ${rowNum}-${colNum}</span>
+            </div>
+            <p class="feed-item-text">${escapeHtml(display)}</p>
+          </div>
+        `);
+      });
+
+      if (!itemsHtml.length) {
+        studentMyWishesEl.innerHTML = `
+          <div class="student-feed-empty">
+            <i class="fa-solid fa-droplet"></i> 送出後可在此查看掛卡進度與大屏最新祈福
+          </div>
+        `;
+      } else {
+        studentMyWishesEl.innerHTML = itemsHtml.join('');
+      }
+    }
+
+    const participantManager = window.RealtimeSync.createParticipantManager({
+      roomId: hostRoomParam,
+      getIdentity: () => ({
+        participantId,
+        name: studentNameInput ? studentNameInput.value.trim() : ''
+      }),
+      getClientVersion: () => clientVersion,
+      onStatusChange: (status, text) => {
+        if (!connBadge) return;
+        connBadge.className = `conn-badge ${status}`;
+        let iconCls = 'fa-spinner fa-spin';
+        if (status === 'connected') iconCls = 'fa-circle-check';
+        else if (status === 'error') iconCls = 'fa-triangle-exclamation';
+        connBadge.innerHTML = `<i class="fa-solid ${iconCls}"></i> <span>${escapeHtml(text)}</span>`;
+        if (btnReconnect) {
+          btnReconnect.classList.toggle('hidden', status === 'connected');
+        }
+      },
+      onSyncState: (state, version) => {
+        latestSyncedState = state;
+        if (typeof version === 'number') clientVersion = version;
+        applySyncedStateTo3D(state);
+        renderStudentFeed();
+      },
+      onWishAck: (data) => {
+        const found = myPendingAndSent.find((x) => x.msgId === data.msgId);
+        if (found) {
+          found.status = 'acked';
+          found.slotIndex = typeof data.slotIndex === 'number' ? data.slotIndex : 0;
+        }
+        renderStudentFeed();
+        showToast('您的祈福卡已成功掛上大屏 3D 祈福牆！');
+      },
+      onWishFailed: (msgId) => {
+        const found = myPendingAndSent.find((x) => x.msgId === msgId);
+        if (found) found.status = 'failed';
+        renderStudentFeed();
+        showToast('傳送逾時，請點擊「重連」後再試一次');
+      }
+    });
+
+    participantManager.connect();
+
+    if (studentNameInput) {
+      studentNameInput.addEventListener('input', () => {
+        try {
+          sessionStorage.setItem(STUDENT_NAME_KEY, studentNameInput.value.trim());
+        } catch (_) {}
+        participantManager.notifyIdentityChanged();
+      });
+    }
+
+    if (btnReconnect) {
+      btnReconnect.addEventListener('click', () => {
+        participantManager.reconnect();
+      });
+    }
+
+    if (btnNextStudent) {
+      btnNextStudent.addEventListener('click', () => {
+        participantId = createParticipantId();
+        try {
+          sessionStorage.setItem(STUDENT_ID_KEY, participantId);
+          sessionStorage.removeItem(STUDENT_NAME_KEY);
+        } catch (_) {}
+        if (studentNameInput) studentNameInput.value = '';
+        if (studentWishInput) studentWishInput.value = '';
+        setStudentFormError('');
+        participantManager.notifyIdentityChanged();
+        showToast('已切換為下一位同學，請輸入姓名與心願！');
+      });
+    }
+
+    studentChips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        if (studentWishInput) {
+          studentWishInput.value = chip.dataset.wish || '';
+          setStudentFormError('');
+        }
+      });
+    });
+
+    if (studentWishInput) {
+      studentWishInput.addEventListener('input', () => setStudentFormError(''));
+    }
+
+    if (btnStudentSubmit) {
+      btnStudentSubmit.addEventListener('click', () => {
+        const wish = studentWishInput ? studentWishInput.value.trim() : '';
+        if (!wish) {
+          setStudentFormError('請先寫下您的祈福心願，或點選上方快速標籤！');
+          return;
+        }
+        setStudentFormError('');
+        const msgId = participantManager.submitWish(wish);
+        myPendingAndSent.push({
+          msgId,
+          wishText: wish,
+          status: 'sending',
+          slotIndex: 0
+        });
+        if (studentWishInput) studentWishInput.value = '';
+        renderStudentFeed();
+      });
+    }
+
+    if (btnStudentExport) {
+      btnStudentExport.addEventListener('click', () => {
+        const name = studentNameInput ? studentNameInput.value.trim() : '';
+        const wish = (studentWishInput ? studentWishInput.value.trim() : '') || '平安順心・學業進步';
+        exportSquareBlessingCardImage({
+          name,
+          wish,
+          slotLabel: '誠心祈福御守'
+        });
+      });
+    }
+
+    if (btnToggle3DPreview && participantShell && btnBackToWishForm) {
+      btnToggle3DPreview.addEventListener('click', () => {
+        participantShell.classList.add('hidden');
+        btnBackToWishForm.classList.remove('hidden');
+        if (isSceneReady) selectSpot(4, false);
+      });
+      btnBackToWishForm.addEventListener('click', () => {
+        btnBackToWishForm.classList.add('hidden');
+        participantShell.classList.remove('hidden');
+      });
+    }
+  }
 });

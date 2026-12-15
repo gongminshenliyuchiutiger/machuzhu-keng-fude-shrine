@@ -307,15 +307,23 @@
           點擊任一祈福卡可<strong>放大檢視／編輯／刪除／匯出正方形圖片</strong>；桌機可直接<strong>拖曳卡片更換位置</strong>，手機可點選「換位模式」依序點兩格互換，3D 祈福牆會即時同步！
         </p>
         <div class="wall-toolbar">
-          <button type="button" id="btn-toggle-swap" class="secondary-btn compact">
-            <i class="fa-solid fa-arrows-left-right"></i> <span id="swap-mode-label">點選換位：關閉</span>
-          </button>
+          <div class="wall-toolbar-left">
+            <button type="button" id="btn-toggle-swap" class="secondary-btn compact">
+              <i class="fa-solid fa-arrows-left-right"></i> <span id="swap-mode-label">點選換位：關閉</span>
+            </button>
+            <button type="button" id="btn-toggle-names" class="secondary-btn compact">
+              <i class="fa-solid fa-user-secret"></i> <span id="names-mode-label">姓名標籤：隱藏</span>
+            </button>
+          </div>
           <div class="wall-io-group">
             <button type="button" id="btn-export-wishes" class="secondary-btn compact">
               <i class="fa-solid fa-file-export"></i> 匯出全部願望
             </button>
             <button type="button" id="btn-import-wishes" class="secondary-btn compact">
               <i class="fa-solid fa-file-import"></i> 匯入願望
+            </button>
+            <button type="button" id="btn-clear-all-wishes" class="secondary-btn compact danger-btn">
+              <i class="fa-solid fa-trash-can"></i> <span>全部清空</span>
             </button>
             <input type="file" id="import-wishes-file" accept=".json,application/json" hidden />
           </div>
@@ -428,6 +436,205 @@
     </div>
   </div>
 
+  <!-- 參與名單與許願明細彈窗（主控端專用） -->
+  <div id="participants-modal" class="modal-backdrop hidden">
+    <div class="modal-card large">
+      <div class="modal-header">
+        <h3><i class="fa-solid fa-users"></i> 參與名單與祈福明細</h3>
+        <button id="btn-close-participants" class="icon-only-btn">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="participants-summary-bar">
+          <span><i class="fa-solid fa-mobile-screen-button"></i> 目前連線：<strong id="modal-peer-count">0</strong> 臺</span>
+          <span><i class="fa-solid fa-droplet"></i> 已掛祈福：<strong id="modal-wish-count">0</strong> 則</span>
+          <button type="button" id="btn-modal-toggle-names" class="secondary-btn compact">
+            <i class="fa-solid fa-eye-slash"></i> <span>大屏顯示姓名：關閉</span>
+          </button>
+        </div>
+        <div id="participants-list" class="participants-list">
+          <div class="participants-empty">
+            <i class="fa-solid fa-inbox"></i> 目前尚無學生掃碼送出許願
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主控端右下角：掃碼懸浮球 -->
+  <button type="button" id="scan-fab" class="scan-fab host-only" title="開啟掃碼加入與即時連線面板" aria-label="開啟掃碼加入面板">
+    <i class="fa-solid fa-qrcode"></i>
+    <span id="scan-fab-badge" class="scan-fab-badge">0</span>
+    <span id="scan-fab-bubble" class="scan-fab-bubble hidden"></span>
+  </button>
+
+  <!-- 主控端：無遮罩可拖曳浮動 QR 小卡 -->
+  <section id="qr-float-card" class="qr-float-card host-only hidden" aria-label="學生掃碼許願連線小卡">
+    <div id="qr-card-drag-handle" class="qr-card-header" title="按住拖曳移動位置">
+      <div class="qr-card-title">
+        <i class="fa-solid fa-qrcode"></i>
+        <span>掃碼掛上祈福卡</span>
+      </div>
+      <div class="qr-card-win-btns">
+        <button type="button" id="btn-qr-resize" class="qr-mini-icon-btn" title="放大 / 縮小條碼">
+          <i class="fa-solid fa-up-right-and-down-left-from-center"></i>
+        </button>
+        <button type="button" id="btn-qr-close" class="qr-mini-icon-btn" title="收合小卡">
+          <i class="fa-solid fa-minus"></i>
+        </button>
+      </div>
+    </div>
+
+    <div class="qr-card-body">
+      <div id="qr-code-box" class="qr-code-box" title="點擊切換條碼大小"></div>
+
+      <div class="qr-stats-row">
+        <span class="qr-stat-pill" title="房間代碼">
+          <i class="fa-solid fa-key"></i> <strong id="qr-room-code">------</strong>
+        </span>
+        <span class="qr-stat-pill" title="已連線裝置臺數">
+          <i class="fa-solid fa-wifi"></i> <strong id="qr-peer-count">0</strong> 臺
+        </span>
+        <span class="qr-stat-pill" title="已掛上祈福卡數">
+          <i class="fa-solid fa-droplet"></i> <strong id="qr-wish-count">0</strong> 則
+        </span>
+      </div>
+
+      <p class="qr-privacy-note">
+        <i class="fa-solid fa-shield-halved"></i> 資料僅留存本臺大屏，不傳至他處
+      </p>
+
+      <!-- file:// 模式精簡部署網址輸入框 -->
+      <div id="file-origin-wrap" class="file-origin-wrap hidden">
+        <div class="file-origin-label">
+          <i class="fa-solid fa-triangle-exclamation"></i> 本機檔案模式：請貼上已部署網址以供手機掃碼
+        </div>
+        <div class="file-origin-row">
+          <input type="url" id="file-origin-input" placeholder="https://example.github.io/..." />
+          <button type="button" id="btn-apply-origin" class="secondary-btn compact">套用</button>
+        </div>
+      </div>
+
+      <div class="qr-card-actions">
+        <button type="button" id="btn-qr-size-toggle" class="qr-action-btn">
+          <i class="fa-solid fa-magnifying-glass-plus"></i> <span>放大</span>
+        </button>
+        <button type="button" id="btn-qr-roster" class="qr-action-btn">
+          <i class="fa-solid fa-users"></i> <span>名單</span>
+        </button>
+        <button type="button" id="btn-qr-copy" class="qr-action-btn">
+          <i class="fa-solid fa-copy"></i> <span>複製連結</span>
+        </button>
+        <button type="button" id="btn-qr-new-code" class="qr-action-btn">
+          <i class="fa-solid fa-arrows-rotate"></i> <span>換代碼</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 參與者端（學生手機掃碼）專屬互動介面 -->
+  <main id="participant-shell" class="participant-shell participant-only hidden" aria-label="學生掃碼祈福介面">
+    <!-- 精簡連線狀態列 -->
+    <div class="student-status-bar">
+      <div class="student-status-top">
+        <span id="student-conn-badge" class="conn-badge connecting">
+          <i class="fa-solid fa-spinner fa-spin"></i> <span>正在連線至大屏...</span>
+        </span>
+        <div class="student-status-btns">
+          <button type="button" id="btn-student-reconnect" class="secondary-btn compact hidden">
+            <i class="fa-solid fa-rotate-right"></i> 重連
+          </button>
+          <button type="button" id="btn-next-student" class="secondary-btn compact" title="清空目前資料，換下一位同學使用">
+            <i class="fa-solid fa-user-plus"></i> 換下一位
+          </button>
+        </div>
+      </div>
+
+      <div class="student-identity-row">
+        <label for="student-name-input">
+          <i class="fa-solid fa-id-card"></i> 姓名／座號
+        </label>
+        <input type="text" id="student-name-input" maxlength="12" placeholder="選填（例：王小明 12號）" />
+      </div>
+    </div>
+
+    <!-- 學生祈福許願主卡片 -->
+    <section class="student-wish-card">
+      <div class="student-card-title-row">
+        <h2><i class="fa-solid fa-hands-praying"></i> 掃碼掛上祈福卡</h2>
+        <button type="button" id="btn-toggle-3d-preview" class="secondary-btn compact">
+          <i class="fa-solid fa-cube"></i> <span>看 3D 廟宇</span>
+        </button>
+      </div>
+
+      <p class="student-card-desc">
+        寫下心願送出後，將即時掛上教室大屏的「蔴竹坑福德祠」3D 祈福卡牆！
+      </p>
+
+      <div class="preset-wishes student-presets">
+        <button type="button" class="wish-chip student-chip" data-wish="金榜題名・學業進步">
+          <i class="fa-solid fa-graduation-cap"></i> 學業進步
+        </button>
+        <button type="button" class="wish-chip student-chip" data-wish="身體健康・萬事順遂">
+          <i class="fa-solid fa-heart-pulse"></i> 健康順遂
+        </button>
+        <button type="button" class="wish-chip student-chip" data-wish="闔家平安・吉祥如意">
+          <i class="fa-solid fa-shield-heart"></i> 平安吉祥
+        </button>
+        <button type="button" class="wish-chip student-chip" data-wish="貴人相助・人際良緣">
+          <i class="fa-solid fa-heart"></i> 人際良緣
+        </button>
+        <button type="button" class="wish-chip student-chip" data-wish="運動會大晴天・活力滿滿">
+          <i class="fa-solid fa-sun"></i> 祈求晴天
+        </button>
+        <button type="button" class="wish-chip student-chip" data-wish="考試順利・心想事成">
+          <i class="fa-solid fa-star"></i> 考試順利
+        </button>
+      </div>
+
+      <div class="form-group">
+        <label for="student-wish-input"><i class="fa-solid fa-pen-fancy"></i> 我的祈福心願</label>
+        <textarea id="student-wish-input" rows="3" maxlength="50" placeholder="請輸入您的心願（最多 50 字）"></textarea>
+      </div>
+
+      <div id="student-form-error" class="form-error-msg hidden">
+        <i class="fa-solid fa-circle-exclamation"></i> <span></span>
+      </div>
+
+      <div class="student-submit-row">
+        <button type="button" id="btn-student-export" class="secondary-btn gold-outline-btn">
+          <i class="fa-solid fa-image"></i> 存成紀念圖
+        </button>
+        <button type="button" id="btn-student-submit" class="submit-pray-btn">
+          <i class="fa-solid fa-paper-plane"></i> <span>誠心掛上祈福牆</span>
+        </button>
+      </div>
+
+      <p class="student-privacy-tip">
+        <i class="fa-solid fa-lock"></i> 資料僅留存大屏，不上傳第三方伺服器
+      </p>
+    </section>
+
+    <!-- 即時同步狀態與我的許願紀錄 -->
+    <section class="student-feed-card">
+      <div class="student-feed-header">
+        <h3><i class="fa-solid fa-tags"></i> 大屏祈福牆即時動態</h3>
+        <span class="student-feed-count">已掛上 <strong id="student-wall-count">0</strong> 則</span>
+      </div>
+      <div id="student-my-wishes" class="student-my-wishes">
+        <div class="student-feed-empty">
+          <i class="fa-solid fa-droplet"></i> 送出後可在此查看掛卡進度與大屏最新祈福
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 學生端查看 3D 廟宇時的返回按鈕 -->
+  <button type="button" id="btn-back-to-wish-form" class="back-to-wish-btn participant-only hidden">
+    <i class="fa-solid fa-pen-to-square"></i> 返回寫祈福卡
+  </button>
+
   <!-- 祈福成功提示 Toast -->
   <div id="toast-msg" class="toast-msg hidden">
     <i class="fa-solid fa-circle-check"></i>
@@ -436,7 +643,10 @@
 
   <!-- 左下角可移動吉祥物 -->
   <div id="mascot-container" class="mascot-container" title="拖曳我移動到任何地方！">
-    <img src="image/LiyuChillGuy.svg" alt="LiyuChillGuy 吉祥物" class="mascot-img" draggable="false" />
+    <img src="image/LiyuChillGuy.svg" alt="LiyuChillGuy 吉祥物" class="mascot-img" draggable="false" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+    <div class="mascot-fallback" style="display:none;" aria-label="吉祥物">
+      <i class="fa-solid fa-fish-fins"></i>
+    </div>
     <div class="mascot-tooltip">
       <i class="fa-solid fa-arrows-up-down-left-right"></i> 可拖曳移動
     </div>
@@ -458,9 +668,12 @@
   <!-- Three.js & OrbitControls (支援本地雙擊與伺服器模式) -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <!-- QR Code 生成器 -->
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
 
   <script src="js/textures.js"></script>
   <script src="js/temple3d.js"></script>
+  <script src="js/realtime.js"></script>
   <script src="js/main.js"></script>
 </body>
 </html>

@@ -46,11 +46,20 @@ window.RealtimeSync = (() => {
     return mqttLibPromise;
   }
 
-  // 定點／廣播傳送防護，避免目標斷線產生未捕捉 Promise 錯誤
-  function safeSend(sendFn, payload, targetPeerId) {
-    if (typeof sendFn !== 'function') return;
+  function extractPeerId(ctxOrId) {
+    if (!ctxOrId) return '';
+    if (typeof ctxOrId === 'string') return ctxOrId;
+    if (typeof ctxOrId === 'object' && ctxOrId.peerId) return String(ctxOrId.peerId);
+    return '';
+  }
+
+  // 定點／廣播傳送防護（符合 Trystero 0.27.0 action.send(data, { target }) API）
+  function safeSend(actionObj, payload, targetPeerId) {
+    if (!actionObj || typeof actionObj.send !== 'function') return;
     try {
-      const res = targetPeerId !== undefined ? sendFn(payload, targetPeerId) : sendFn(payload);
+      const res = targetPeerId
+        ? actionObj.send(payload, { target: targetPeerId })
+        : actionObj.send(payload);
       if (res && typeof res.catch === 'function') {
         res.catch(() => {});
       }
@@ -107,27 +116,30 @@ window.RealtimeSync = (() => {
       if (disposed) return;
 
       const lib = chName === 'nostr' ? await getNostrLib() : await getMqttLib();
+      if (disposed) return;
       const appId = chName === 'nostr' ? APP_ID_NOSTR : APP_ID_MQTT;
       const room = lib.joinRoom({ appId, identity: 'none' }, roomId);
 
-      // Action 名稱嚴格限制 <= 12 bytes
-      const [sendSync] = room.makeAction('sync');
-      const [, onHello] = room.makeAction('hello');
-      const [, onWish] = room.makeAction('wish');
-      const [sendAck] = room.makeAction('ack');
-      const [, onPing] = room.makeAction('ping');
-      const [sendPong] = room.makeAction('pong');
+      // Action 名稱嚴格限制 <= 12 bytes（Trystero 0.27.0 回傳 { send, onMessage } 物件）
+      const syncAct = room.makeAction('sync');
+      const helloAct = room.makeAction('hello');
+      const wishAct = room.makeAction('wish');
+      const ackAct = room.makeAction('ack');
+      const pingAct = room.makeAction('ping');
+      const pongAct = room.makeAction('pong');
 
       const chObj = {
         name: chName,
         room,
-        sendSync,
-        sendAck,
-        sendPong
+        syncAct,
+        ackAct,
+        pongAct
       };
       channels[chName] = chObj;
 
-      room.onPeerJoin((peerId) => {
+      room.onPeerJoin((ctx) => {
+        const peerId = extractPeerId(ctx);
+        if (!peerId) return;
         activePeers.set(`${chName}:${peerId}`, {
           peerId,
           chName,
@@ -137,15 +149,19 @@ window.RealtimeSync = (() => {
         notifyPeerCount();
         // 主動推送最新狀態給新加入者
         const snap = getStateSnapshot();
-        safeSend(sendSync, { version: snap.version, state: snap, seq: ++seqCounter }, peerId);
+        safeSend(syncAct, { version: snap.version, state: snap, seq: ++seqCounter }, peerId);
       });
 
-      room.onPeerLeave((peerId) => {
+      room.onPeerLeave((ctx) => {
+        const peerId = extractPeerId(ctx);
+        if (!peerId) return;
         activePeers.delete(`${chName}:${peerId}`);
         notifyPeerCount();
       });
 
-      onHello((data, peerId) => {
+      helloAct.onMessage((data, ctx) => {
+        const peerId = extractPeerId(ctx);
+        if (!peerId) return;
         const key = `${chName}:${peerId}`;
         const existing = activePeers.get(key) || { peerId, chName };
         existing.participantId = data && data.participantId ? String(data.participantId) : '';
@@ -158,20 +174,23 @@ window.RealtimeSync = (() => {
         }
 
         const snap = getStateSnapshot();
-        safeSend(sendSync, { version: snap.version, state: snap, seq: ++seqCounter }, peerId);
+        safeSend(syncAct, { version: snap.version, state: snap, seq: ++seqCounter }, peerId);
       });
 
-      onPing((data, peerId) => {
+      pingAct.onMessage((data, ctx) => {
+        const peerId = extractPeerId(ctx);
+        if (!peerId) return;
         const snap = getStateSnapshot();
         const clientVersion = data && typeof data.clientVersion === 'number' ? data.clientVersion : -1;
         if (clientVersion !== snap.version) {
-          safeSend(sendPong, { version: snap.version, state: snap }, peerId);
+          safeSend(pongAct, { version: snap.version, state: snap }, peerId);
         } else {
-          safeSend(sendPong, { version: snap.version }, peerId);
+          safeSend(pongAct, { version: snap.version }, peerId);
         }
       });
 
-      onWish((data, peerId) => {
+      wishAct.onMessage((data, ctx) => {
+        const peerId = extractPeerId(ctx);
         if (!data || !data.msgId) return;
         const msgId = String(data.msgId);
         const isDuplicate = processedMsgIds.has(msgId);
@@ -185,12 +204,14 @@ window.RealtimeSync = (() => {
         }
 
         // 回傳 ACK 給該參與者
-        safeSend(sendAck, {
-          msgId,
-          slotIndex: result.slotIndex,
-          version: result.version,
-          duplicate: isDuplicate
-        }, peerId);
+        if (peerId) {
+          safeSend(ackAct, {
+            msgId,
+            slotIndex: result.slotIndex,
+            version: result.version,
+            duplicate: isDuplicate
+          }, peerId);
+        }
 
         // 若為新許願，立即向所有通道廣播最新狀態
         if (!isDuplicate) {
@@ -203,10 +224,10 @@ window.RealtimeSync = (() => {
       const snap = getStateSnapshot();
       const payload = { version: snap.version, state: snap, seq: ++seqCounter };
       if (channels.nostr) {
-        safeSend(channels.nostr.sendSync, payload);
+        safeSend(channels.nostr.syncAct, payload);
       }
       if (channels.mqtt) {
-        safeSend(channels.mqtt.sendSync, payload);
+        safeSend(channels.mqtt.syncAct, payload);
       }
     }
 
@@ -293,19 +314,19 @@ window.RealtimeSync = (() => {
     function sendHelloOnChannel(ch) {
       if (!ch) return;
       const ident = getIdentity();
-      safeSend(ch.sendHello, {
+      safeSend(ch.helloAct, {
         participantId: ident.participantId,
         name: ident.name,
         clientVersion: getClientVersion()
       });
     }
 
-    function getActiveSendWish() {
+    function getActiveWishAct() {
       if (lockedChannel && channels[lockedChannel]) {
-        return channels[lockedChannel].sendWish;
+        return channels[lockedChannel].wishAct;
       }
-      if (channels.nostr) return channels.nostr.sendWish;
-      if (channels.mqtt) return channels.mqtt.sendWish;
+      if (channels.nostr) return channels.nostr.wishAct;
+      if (channels.mqtt) return channels.mqtt.wishAct;
       return null;
     }
 
@@ -340,19 +361,19 @@ window.RealtimeSync = (() => {
         const appId = chName === 'nostr' ? APP_ID_NOSTR : APP_ID_MQTT;
         const room = lib.joinRoom({ appId, identity: 'none' }, roomId);
 
-        const [, onSync] = room.makeAction('sync');
-        const [sendHello] = room.makeAction('hello');
-        const [sendWish] = room.makeAction('wish');
-        const [, onAck] = room.makeAction('ack');
-        const [sendPing] = room.makeAction('ping');
-        const [, onPong] = room.makeAction('pong');
+        const syncAct = room.makeAction('sync');
+        const helloAct = room.makeAction('hello');
+        const wishAct = room.makeAction('wish');
+        const ackAct = room.makeAction('ack');
+        const pingAct = room.makeAction('ping');
+        const pongAct = room.makeAction('pong');
 
         const chObj = {
           name: chName,
           room,
-          sendHello,
-          sendWish,
-          sendPing
+          helloAct,
+          wishAct,
+          pingAct
         };
         channels[chName] = chObj;
 
@@ -360,11 +381,11 @@ window.RealtimeSync = (() => {
           sendHelloOnChannel(chObj);
         });
 
-        onSync((data) => {
+        syncAct.onMessage((data) => {
           handleIncomingSync(chName, data);
         });
 
-        onAck((data) => {
+        ackAct.onMessage((data) => {
           if (!data || !data.msgId) return;
           const msgId = String(data.msgId);
           const entry = pendingAckMap.get(msgId);
@@ -377,7 +398,7 @@ window.RealtimeSync = (() => {
           }
         });
 
-        onPong((data) => {
+        pongAct.onMessage((data) => {
           setStatus('connected', '已連線至大屏');
           if (data && data.state && typeof onSyncState === 'function') {
             onSyncState(data.state, data.version);
@@ -427,7 +448,7 @@ window.RealtimeSync = (() => {
       const ch = (lockedChannel && channels[lockedChannel]) || channels.nostr || channels.mqtt;
       if (!ch) return;
       const ident = getIdentity();
-      safeSend(ch.sendPing, {
+      safeSend(ch.pingAct, {
         participantId: ident.participantId,
         clientVersion: getClientVersion()
       });
@@ -466,9 +487,9 @@ window.RealtimeSync = (() => {
         setTimeout(() => {
           const stillPending = pendingAckMap.get(msgId);
           if (!stillPending) return;
-          const sendFn = getActiveSendWish();
-          if (sendFn) {
-            safeSend(sendFn, stillPending.payload);
+          const act = getActiveWishAct();
+          if (act) {
+            safeSend(act, stillPending.payload);
           }
           scheduleRetry(msgId);
         }, 900);
@@ -492,9 +513,9 @@ window.RealtimeSync = (() => {
         timer: null
       });
 
-      const sendFn = getActiveSendWish();
-      if (sendFn) {
-        safeSend(sendFn, payload);
+      const act = getActiveWishAct();
+      if (act) {
+        safeSend(act, payload);
       }
       scheduleRetry(msgId);
       return msgId;

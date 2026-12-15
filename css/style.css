@@ -2256,6 +2256,13 @@ body.role-host .participant-only {
     transform-origin: bottom left;
   }
 
+  body.role-participant .mascot-container {
+    transform: scale(0.64);
+    left: 6px;
+    bottom: 6px;
+    z-index: 25;
+  }
+
   .student-submit-row {
     flex-direction: column;
   }
